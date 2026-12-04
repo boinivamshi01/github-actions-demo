@@ -4,6 +4,14 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      rollback_tag:
+        description: "Existing image tag to promote to latest (leave blank to build current source)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -12,6 +20,7 @@ permissions:
 
 jobs:
   deploy:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -32,3 +41,52 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  docker:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/github-actions-demo
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.rollback_tag == '' }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.rollback_tag == '' }}
+
+      - name: Generate image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.rollback_tag == '' }}
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-,format=long
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.rollback_tag == '' }}
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Roll back latest image
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.rollback_tag != '' }}
+        env:
+          ROLLBACK_TAG: ${{ inputs.rollback_tag }}
+        run: |
+          docker pull "$IMAGE_NAME:$ROLLBACK_TAG"
+          docker tag "$IMAGE_NAME:$ROLLBACK_TAG" "$IMAGE_NAME:latest"
+          docker push "$IMAGE_NAME:latest"
